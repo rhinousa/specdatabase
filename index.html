@@ -1744,12 +1744,13 @@ async function checkForEditorDraftRecovery() {
 
     const savedTime = draft.savedAt ? new Date(draft.savedAt).toLocaleString() : 'an earlier session';
     const label = draft.editorItem.sku_no || draft.editorItem.description || 'a new item';
-    const wantsResume = await askYesNo({
+    const choice = await askThree({
         title: 'Resume unsaved editor work?',
-        sub: `Found in-progress edits for "${label}" auto-saved from ${source} at ${savedTime}, from before it was submitted to the Consolidated Manager. Resume editing, or discard it?`,
-        yesText: 'Resume editing',
-        noText: 'Discard'
+        sub: `Found in-progress edits for "${label}" auto-saved from ${source} at ${savedTime}, from before it was submitted to the Consolidated Manager. Resume editing, skip for now to look at other specs (this will ask again next time you sign in or open a new tab), or discard it?`,
+        a: 'Resume editing', b: 'Skip for now', c: 'Discard'
     });
+    if (choice === 'b') return;
+    const wantsResume = choice === 'a';
     if (wantsResume) {
         editingIdx = (draft.editingIdx === null || draft.editingIdx === undefined) ? null : draft.editingIdx;
         editorItem = draft.editorItem;
@@ -4985,9 +4986,9 @@ function editorDeleteDrawing(drIdx) {
     renderEditorForm();
 }
 function editorAddFeature() { editorItem.features.push({id:(editorItem.features.length+1).toString(),text:"",photo:""}); renderEditorForm(); }
-function editorDeleteFeature(fIdx) { editorItem.features.splice(fIdx,1); renderEditorForm(); }
+function editorDeleteFeature(fIdx) { editorShiftRowPhotos('features_photo_', fIdx); editorItem.features.splice(fIdx,1); renderEditorForm(); }
 function editorAddBenefit() { editorItem.benefits.push({id:(editorItem.benefits.length+1).toString(),text:"",photo:""}); renderEditorForm(); }
-function editorDeleteBenefit(bIdx) { editorItem.benefits.splice(bIdx,1); renderEditorForm(); }
+function editorDeleteBenefit(bIdx) { editorShiftRowPhotos('benefits_photo_', bIdx); editorItem.benefits.splice(bIdx,1); renderEditorForm(); }
 // Keeps REF/ITEM numbers matching each row's actual position (1, 2, 3...) after any add or
 // delete — same renumber-on-change pattern already used for BOM component Part IDs, applied
 // here to Compliance, CTQ, and Material Component rows so deleting row 5 shifts what was row
@@ -4998,7 +4999,20 @@ function editorRenumberOtherComponents() { (editorItem.other_components||[]).for
 function editorAddCompliance() { editorItem.compliance.push({id:(editorItem.compliance.length+1).toString(),test:"",standard:"",criteria:"",requirements:""}); editorRenumberCompliance(); renderEditorForm(); }
 function editorDeleteCompliance(cIdx) { editorItem.compliance.splice(cIdx,1); editorRenumberCompliance(); renderEditorForm(); }
 function editorAddCtq() { editorItem.ctq.push({id:(editorItem.ctq.length+1).toString(),factor:"",description:"",criteria:"",photo:""}); editorRenumberCtq(); renderEditorForm(); }
-function editorDeleteCtq(qIdx) { editorItem.ctq.splice(qIdx,1); editorRenumberCtq(); renderEditorForm(); }
+// Feature / Benefit / CTQ photos are stored by row position (features_photo_0, ctq_photo_3 …). Deleting a row must
+// pull the photos of the rows below it up one place, otherwise every photo ends up beside the wrong row.
+function editorShiftRowPhotos(prefix, delIdx) {
+    const re = new RegExp('^' + prefix + '(\\d+)$');
+    const nums = Object.keys(editorItem).map(k => re.exec(k)).filter(Boolean).map(m => +m[1]);
+    if (!nums.length) return;
+    const max = Math.max.apply(null, nums);
+    for (let i = delIdx; i < max; i++) {
+        const nxt = editorItem[prefix + (i + 1)];
+        if (nxt) editorItem[prefix + i] = nxt; else delete editorItem[prefix + i];
+    }
+    delete editorItem[prefix + max];
+}
+function editorDeleteCtq(qIdx) { editorShiftRowPhotos('ctq_photo_', qIdx); editorItem.ctq.splice(qIdx,1); editorRenumberCtq(); renderEditorForm(); }
 function editorAddOtherComponent() {
     const n = editorItem.other_components.length + 1;
     editorItem.other_components.push({ id:n.toString(), item:n.toString(), component_desc:"", material:"" });
@@ -7626,7 +7640,7 @@ function tryDeepLink() {
             { key: 'bp', label: 'Blister Packaging', fields: pick(/^(show_)?bp_/, ['show_blister']) },
             { key: 'marketing', label: 'Marketing Features & Benefits (+ Instructions artwork)', fields: ['show_marketing', 'features', 'benefits', 'instructions_photo'], dynamic: /^(features|benefits)_photo_\d+$/ },
             { key: 'compliance', label: 'Compliance / Testing', fields: ['show_compliance', 'compliance'], rows: 'compliance', flag: 'show_compliance', rowLabel: r => `Ref ${r.id || ''} — ${r.test || '(no test)'}` },
-            { key: 'ctq', label: 'CTQ (Critical to Quality)', fields: ['show_ctq', 'ctq'], rows: 'ctq', flag: 'show_ctq', rowLabel: r => `#${r.id || ''} — ${r.factor || '(no factor)'}` },
+            { key: 'ctq', label: 'CTQ (Critical to Quality)', fields: ['show_ctq', 'ctq'], dynamic: /^ctq_photo_\d+$/, photoPrefix: 'ctq_photo_', rows: 'ctq', flag: 'show_ctq', rowLabel: r => `#${r.id || ''} — ${r.factor || '(no factor)'}` },
             { key: 'drawing', label: 'Engineering Drawing', fields: ['show_drawing', 'drawing_photo', 'drawings'], rows: 'drawings', flag: 'show_drawing', rowLabel: r => `#${r.id || ''} — ${r.name || '(unnamed drawing)'}` },
             { key: 'other', label: 'Other / Material Components', fields: ['show_other_components', 'other_components_photo', 'other_components'], rows: 'other_components', flag: 'show_other_components', rowLabel: r => `#${r.id || r.item || ''} — ${r.component_desc || r.item || '(no description)'}` },
             { key: 'auth', label: 'Authorization & Sign-Off page (on/off)', fields: ['show_authorization'] }
@@ -7636,6 +7650,10 @@ function tryDeepLink() {
         const o = {};
         g.fields.forEach(k => { if (item[k] !== undefined) o[k] = clone(item[k]); });
         if (g.dynamic) Object.keys(item).forEach(k => { if (g.dynamic.test(k)) o[k] = item[k]; });
+        if (onlyRows && g.photoPrefix) {                 // row photos live in flat keys by position: re-key them 0..n-1 for the picked rows
+            Object.keys(o).forEach(k => { if (g.dynamic.test(k)) delete o[k]; });
+            Array.from(onlyRows).sort((a, b) => a - b).forEach((orig, j) => { if (item[g.photoPrefix + orig]) o[g.photoPrefix + j] = item[g.photoPrefix + orig]; });
+        }
         if (onlyRows) { const set = onlyRows; o[g.rows] = (item[g.rows] || []).filter((_, i) => set.has(i)).map(clone); delete o[g.flag]; }
         return o;
     }
@@ -7709,7 +7727,7 @@ function tryDeepLink() {
                     const set = S.rows[g.key] || new Set();
                     rowsHtml += `<div style="margin:7px 0 2px 24px;padding-left:10px;border-left:2px solid #1f2937;${checked ? 'opacity:.4;pointer-events:none' : ''}">
                         <div style="font-size:10px;color:#6b7280;margin-bottom:3px">${checked ? 'Whole section selected — individual rows not needed' : 'Or copy only specific rows (they are ADDED to the target’s list):'}</div>
-                        ${rowsWithData.map(([r, i]) => `<label style="display:flex;align-items:center;gap:8px;padding:2px 0;cursor:pointer"><input type="checkbox" data-r="${g.key}:${i}" ${set.has(i) ? 'checked' : ''} style="accent-color:#44D62C"><span style="font-size:12px">${esc(g.rowLabel(r))}${countPhotos(r) ? ' <span style="color:#6b7280">· 📷</span>' : ''}</span></label>`).join('')}
+                        ${rowsWithData.map(([r, i]) => `<label style="display:flex;align-items:center;gap:8px;padding:2px 0;cursor:pointer"><input type="checkbox" data-r="${g.key}:${i}" ${set.has(i) ? 'checked' : ''} style="accent-color:#44D62C"><span style="font-size:12px">${esc(g.rowLabel(r))}${(countPhotos(r) || (g.photoPrefix && srcItem[g.photoPrefix + i])) ? ' <span style="color:#6b7280">· 📷</span>' : ''}</span></label>`).join('')}
                     </div>`;
                 }
             }
@@ -7831,7 +7849,9 @@ function tryDeepLink() {
                     labels.push(g.label.replace(/ \(.*\)$/, ''));
                 } else {
                     let list = (tgt[g.rows] || []).slice();
-                    if (list.length && list.every(isEmpty)) list = [];                  // drop the lone blank starter row
+                    if (list.length && list.every(isEmpty)) { list = []; if (g.dynamic) Object.keys(tgt).forEach(k => { if (g.dynamic.test(k)) delete tgt[k]; }); }   // drop the lone blank starter row
+                    const base = list.length;
+                    if (g.photoPrefix) Object.keys(d).forEach(k => { if (g.dynamic.test(k)) tgt[g.photoPrefix + (base + (+k.slice(g.photoPrefix.length)))] = d[k]; });
                     list = list.concat(d[g.rows]);
                     list.forEach((r, i) => { r.id = String(i + 1); if (g.rows === 'other_components') r.item = String(i + 1); });
                     tgt[g.rows] = list;
