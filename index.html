@@ -1331,7 +1331,8 @@ async function fetchSheetData() {
     // The header is now just "Description" (column D); older copies said "Product Description".
     const idxDesc    = (() => { let i = col('product description'); if (i < 0) i = colHeaders.findIndex(h => h === 'description'); if (i < 0) i = 3; return i; })();
     const idxUPC     = col('upc');
-    const idxABC     = col('abc class');
+    // Priority SKU = the current tier column ("Tier - Updated Fulfil ...", column E). The old "ABC Class" column is outdated and only a fallback.
+    const idxABC     = (() => { const t = colHeaders.findIndex(h => h.startsWith('tier')); return t >= 0 ? t : col('abc class'); })();
     const idxGBL     = col('gift box length cm');
     const idxGBW     = col('gift box width cm');
     const idxGBH     = col('gift box height cm');
