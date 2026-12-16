@@ -509,6 +509,7 @@ let currentData = { main_items: [], users: [] };   // consolidated items + users
 let editorItem = null;                  // single item being edited in sheet1
 let editingIdx = null;                  // null = new, number = editing existing
 let activePasteTarget = null;
+let pendingDeleteSku = new Map();       // id -> SKU of items deleted here that still need removing from the sheet (a row is only removed if the SKU still matches)
 let recentlyDeletedIds = new Set();     // ids deleted this session — excluded from merge-recovery
 
 const primaryPhotoKeys = [
@@ -3303,6 +3304,7 @@ async function deleteItem(idx) {
     const ok = await requirePassword('deleteme', { title: 'Confirm Deletion', sub: 'Enter the password to delete this entry.' });
     if (!ok) return;
     recentlyDeletedIds.add(String(currentData.main_items[idx].id));
+    pendingDeleteSku.set(String(currentData.main_items[idx].id), String(currentData.main_items[idx].sku_no || '').trim().toLowerCase());
     currentData.main_items.splice(idx, 1);
     buildConsolidatedView();
     triggerAutoSave();
@@ -6577,7 +6579,7 @@ async function saveToDrive(data, forceSnapshot = false) {
     try {
         const items = data.main_items || [];
         const changed = items.filter(it => JSON.stringify(it) !== itemBaseline.get(String(it.id)));
-        const deletedIds = [...recentlyDeletedIds].map(String).filter(id => !items.some(it => String(it.id) === id));
+        const deletedIds = [...pendingDeleteSku.keys()].filter(id => !items.some(it => String(it.id) === id));
         if (changed.some(sdbHasEmbedded)) {
             setStatus('❌ An item still has an embedded photo — it must be uploaded to Drive first', 'text-red-400');
             return false;
@@ -6629,11 +6631,22 @@ async function saveToDrive(data, forceSnapshot = false) {
         if (appends.length) await gdriveFetch(`${SDB_API}/values/${sdbEnc('Items!A1')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, 'POST', { values: appends });
 
         // deletions last, highest row first so numbers don't shift under us
-        const delRows = deletedIds.map(id => rowById.get(id)).filter(Boolean).sort((a, b) => b - a);
+        // SAFETY: only remove a row if it still holds the item that was deleted. If another person has since reused that ID
+        // for a different item, that row is left alone.
+        let delRows = [];
+        if (deletedIds.length) {
+            const skuCol = headers.map(sdbNorm).indexOf('sku');
+            const skuL = sdbColLetter(skuCol);
+            const sr = skuCol >= 0 ? await gdriveFetch(`${SDB_API}/values/${sdbEnc(`Items!${skuL}2:${skuL}`)}`) : { values: [] };
+            const skuAt = r => sdbStr(((sr.values || [])[r - 2] || [])[0]).trim().toLowerCase();
+            delRows = deletedIds.filter(id => rowById.has(id) && skuCol >= 0 && skuAt(rowById.get(id)) === pendingDeleteSku.get(id)).map(id => rowById.get(id)).sort((a, b) => b - a);
+            deletedIds.forEach(id => { if (!delRows.includes(rowById.get(id))) console.warn('Delete skipped for id', id, '- row no longer holds the deleted item'); });
+        }
         if (delRows.length) {
             await gdriveFetch(`${SDB_API}:batchUpdate`, 'POST', { requests: delRows.map(r => ({ deleteDimension: { range: { sheetId: itemsSheetId, dimension: 'ROWS', startIndex: r - 1, endIndex: r } } })) });
         }
 
+        deletedIds.forEach(id => pendingDeleteSku.delete(id));          // handled once; never re-fired by later saves
         // quick check: every changed item's id is now in the ID column
         const chk = await gdriveFetch(`${SDB_API}/values/${sdbEnc(`Items!${idL}2:${idL}`)}`);
         const present = new Set((chk.values || []).map(v => sdbStr(v && v[0]).trim()));
@@ -6909,6 +6922,11 @@ async function sdbLiveSaveNow() {
         const sku = item.sku_no.trim().toLowerCase();
         let row = null;
         if (editorLiveId) { const f = st.rows.find(r => r.id === String(editorLiveId)); if (f) row = f.row; }
+        if (row && editorLiveNew && Date.now() - (window.__sdbOwnChk || 0) > 20000) {      // SAFETY: a NEW entry may only keep writing to a row that is still my own in-progress row
+            window.__sdbOwnChk = Date.now();
+            const lk = await sdbLockRead(editorLiveId, null);
+            if (sdbLockOwner(lk.status) !== me) { editorLiveId = null; editorLiveNew = false; row = null; console.warn('Live save: that ID now belongs to another item — taking a new ID'); }
+        }
         const clash = st.rows.find(r => r.sku.toLowerCase() === sku && r.row !== row);
         if (clash) {
             // is the clashing row my own earlier "In progress" row (e.g. after reloading a draft)?
@@ -6956,6 +6974,10 @@ async function sdbAbandonLive() {
         const f = st.rows.find(r => r.id === String(id));
         if (!f) return;
         if (wasNew) {
+            // SAFETY: only remove the row if it is still my own unfinished ("In progress – by me") row. A submitted item has no
+            // in-progress status, and a row someone else now holds under this ID is never touched.
+            const lk = await sdbLockRead(id, null);
+            if (sdbLockOwner(lk.status) !== currentEditorName()) { console.warn('Abandon: row', id, 'is not my unfinished draft — left in place'); return; }
             const meta = await sdbMeta();
             const sid = meta.sheets.find(s => s.properties.title === 'Items').properties.sheetId;
             await gdriveFetch(`${SDB_API}:batchUpdate`, 'POST', { requests: [{ deleteDimension: { range: { sheetId: sid, dimension: 'ROWS', startIndex: f.row - 1, endIndex: f.row } } }] });
