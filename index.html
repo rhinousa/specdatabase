@@ -3255,7 +3255,8 @@ function buildConsolidatedCard(item, idx) {
 }
 
 function toggleSelectAll(checked) {
-    document.querySelectorAll('.consolidated-checkbox').forEach(cb => cb.checked = checked);
+    // only the rows currently shown (a search/filter hides the others) — never the hidden ones
+    document.querySelectorAll('.consolidated-checkbox').forEach(cb => { const tr = cb.closest('tr'); cb.checked = checked && (!tr || tr.style.display !== 'none'); });
 }
 
 function duplicateSelected() {
@@ -7936,6 +7937,347 @@ function tryDeepLink() {
     const st = document.createElement('style');
     st.textContent = 'body.viewer-mode [onclick^="openCopyTool"] { display: none !important; }';
     document.head.appendChild(st);
+})();
+
+// ============================================================
+// AUTO PDF — builds the Spec Sheet PDF in the browser (no print dialog) and saves it in Drive, replacing the old file.
+// Same method as the Escalation app: every report page is drawn to an image (html2canvas-pro) and placed on its own PDF
+// page (jsPDF) at the same size as "Export to PDF"; photo links stay clickable. An existing PDF is updated IN PLACE, so its
+// Drive link never changes. Tick items in the Consolidated Manager and click "☁ Create PDFs".
+// ============================================================
+(function installAutoPdf() {
+    const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const LIBS = [
+        'https://cdn.jsdelivr.net/npm/html2canvas-pro@1.5.8/dist/html2canvas-pro.min.js',
+        'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js'
+    ];
+    let libsP = null;
+    function loadLibs() {
+        if (window.html2canvas && window.jspdf) return Promise.resolve();
+        if (libsP) return libsP;
+        libsP = LIBS.reduce((p, src) => p.then(() => new Promise((ok, bad) => {
+            const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => bad(new Error('Could not load ' + src)); document.head.appendChild(s);
+        })), Promise.resolve()).catch(e => { libsP = null; throw e; });
+        return libsP;
+    }
+    const DRIVE_RE = /drive\.google\.com\/thumbnail\?id=([^&"']+)/;
+
+    // ---- photos: download through the Drive API (CORS-safe) and shrink, so the page can be drawn onto a canvas ----
+    const photoCache = new Map();
+    async function loadPhotoData(url) {
+        const m = DRIVE_RE.exec(url || ''); if (!m) return url;
+        const id = m[1]; if (photoCache.has(id)) return photoCache.get(id);
+        let out = url;
+        try {
+            const res = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + gdriveToken } });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const blob = await res.blob();
+            const bmp = await createImageBitmap(blob);
+            const k = Math.min(1, 1500 / bmp.width), c = document.createElement('canvas');
+            c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+            const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height);
+            out = c.toDataURL('image/jpeg', 0.88);
+        } catch (e) { console.warn('PDF photo not loaded', id, e.message); }
+        photoCache.set(id, out);
+        if (photoCache.size > 160) photoCache.delete(photoCache.keys().next().value);
+        return out;
+    }
+    window.__pdfPhotoLoader = loadPhotoData;                     // (replaceable for testing)
+    const waitImages = root => Promise.all([...root.querySelectorAll('img')].map(img => img.complete && img.naturalWidth ? null
+        : new Promise(ok => { img.onload = img.onerror = ok; setTimeout(ok, 20000); })));
+
+    // ---- item -> PDF blob ----
+    async function buildPdfBlob(item) {
+        await loadLibs();
+        let host = document.getElementById('pdf-gen-host');
+        if (!host) {
+            host = document.createElement('div'); host.id = 'pdf-gen-host';
+            host.style.cssText = 'position:fixed;left:-20000px;top:0;width:1100px;pointer-events:none;';
+            document.body.appendChild(host);
+        }
+        const preview = document.getElementById('pdf-preview-content');
+        const keep = preview ? preview.innerHTML : '', keepId = preview ? preview.id : '';
+        if (preview) preview.id = 'pdf-preview-content-keep';               // writeReportToIframe() writes into #pdf-preview-content: lend the id to the hidden copy
+        host.innerHTML = '<div id="pdf-preview-content" style="padding:24px;font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#111;"></div>';
+        try {
+            writeReportToIframe(item);
+            const box = host.querySelector('#pdf-preview-content');
+            box.querySelectorAll('.report-page').forEach(p => { p.style.contentVisibility = 'visible'; });
+            // swap every Drive photo for a downloaded, shrunken copy (same position/size, so the layout does not change)
+            const imgs = [...box.querySelectorAll('img')].filter(i => DRIVE_RE.test(i.getAttribute('src') || ''));
+            for (let i = 0; i < imgs.length; i += 4) {
+                await Promise.all(imgs.slice(i, i + 4).map(async img => { img.removeAttribute('crossorigin'); img.src = await window.__pdfPhotoLoader(img.getAttribute('src')); }));
+            }
+            await waitImages(box);
+            const pages = [...box.querySelectorAll('.report-page > div[style*="background:#fff"]')];
+            if (!pages.length) throw new Error('The report has no pages.');
+            let H = 1344; pages.forEach(el => { if (el.scrollHeight > H) H = el.scrollHeight; }); H += 4;
+            const { jsPDF } = window.jspdf; let pdf = null;
+            for (const el of pages) {
+                Object.assign(el.style, { display: 'flex', flexDirection: 'column', width: '816px', boxSizing: 'border-box', overflow: 'hidden', borderRadius: '0', boxShadow: 'none', height: H + 'px', minHeight: H + 'px' });
+                const W = el.offsetWidth;
+                const canvas = await window.html2canvas(el, { scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false, width: W, height: H, windowWidth: 1100 });
+                const ptW = 612, ptH = ptW * H / W;
+                if (!pdf) pdf = new jsPDF({ unit: 'pt', format: [ptW, ptH], compress: true }); else pdf.addPage([ptW, ptH]);
+                pdf.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, ptW, ptH);
+                const k = ptW / W, base = el.getBoundingClientRect();
+                el.querySelectorAll('a').forEach(a => {
+                    const url = a.getAttribute('href') || a.getAttribute('data-href');
+                    if (!url || !/^https?:/i.test(url)) return;
+                    const r = a.getBoundingClientRect();
+                    if (r.width && r.height) pdf.link((r.left - base.left) * k, (r.top - base.top) * k, r.width * k, r.height * k, { url });
+                });
+            }
+            return pdf.output('blob');
+        } finally {
+            host.innerHTML = '';
+            if (preview) { preview.id = keepId; preview.innerHTML = keep; }
+        }
+    }
+
+    // ---- save to Drive: update the existing PDF in place (keeps its link), else create it in the category folder ----
+    const safeFileName = item => {
+        const raw = (item.sku_no && item.description) ? `${item.sku_no} — ${item.description}` : (item.sku_no || item.description || 'RHINO-USA-Spec');
+        return raw.toString().trim().replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ') + '.pdf';
+    };
+    const fileIdOf = url => { const m = /\/d\/([\w-]{10,})/.exec(url || ''); return m ? m[1] : null; };
+    async function patchContent(id, blob) {
+        const res = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media&supportsAllDrives=true`, { method: 'PATCH', headers: { Authorization: 'Bearer ' + gdriveToken, 'Content-Type': 'application/pdf' }, body: blob });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return id;
+    }
+    async function savePdf(item, blob) {
+        const name = safeFileName(item), cat = getCategoryFromSKU(item.sku_no);
+        const folderId = cat ? CATEGORY_FOLDER_IDS[cat] : PDF_FOLDER_ID;
+        let id = fileIdOf(item.drive_pdf_url), mode = 'replaced';
+        if (id) { try { await patchContent(id, blob); return { id, mode }; } catch (e) { console.warn('In-place update failed, looking by name', e.message); id = null; } }
+        const q = encodeURIComponent(`name='${name.replace(/'/g, "\\'")}' and '${folderId}' in parents and trashed=false and mimeType='application/pdf'`);
+        const found = await gdriveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&supportsAllDrives=true&includeItemsFromAllDrives=true`);
+        if (found.files && found.files.length) { await patchContent(found.files[0].id, blob); return { id: found.files[0].id, mode }; }
+        // new file
+        const boundary = '-------rhinopdf' + Date.now();
+        const meta = JSON.stringify({ name, parents: [folderId], mimeType: 'application/pdf' });
+        const head = new TextEncoder().encode(`\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: application/pdf\r\n\r\n`);
+        const tail = new TextEncoder().encode(`\r\n--${boundary}--`);
+        const body = new Blob([head, blob, tail]);
+        const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id', { method: 'POST', headers: { Authorization: 'Bearer ' + gdriveToken, 'Content-Type': 'multipart/related; boundary=' + boundary }, body });
+        if (!res.ok) throw new Error('Upload failed: HTTP ' + res.status);
+        const f = await res.json();
+        try { await gdriveFetch(`https://www.googleapis.com/drive/v3/files/${f.id}/permissions?supportsAllDrives=true`, 'POST', { role: 'reader', type: 'anyone' }); } catch (e) { console.warn('Could not open sharing on the new PDF', e.message); }
+        return { id: f.id, mode: 'created' };
+    }
+    window.__specPdf = { buildPdfBlob, savePdf };
+
+    // ---- UI ----
+    function overlay() {
+        let el = document.getElementById('pg-overlay');
+        if (!el) { el = document.createElement('div'); el.id = 'pg-overlay'; el.style.cssText = 'position:fixed;inset:0;z-index:100003;background:rgba(0,0,0,.8);display:flex;align-items:center;justify-content:center;padding:20px'; document.body.appendChild(el); }
+        return el;
+    }
+    const box = (inner, w) => { overlay().innerHTML = `<div style="background:#0b0f14;border:1px solid #2a3340;border-radius:14px;width:100%;max-width:${w || 620}px;max-height:90vh;overflow:auto;padding:22px;color:#e5e7eb;font-size:13px">${inner}</div>`; };
+    const btn = (id, txt, kind) => `<button id="${id}" style="padding:9px 18px;border-radius:9px;font-weight:800;font-size:12px;cursor:pointer;border:1px solid ${kind === 'go' ? '#44D62C' : '#374151'};background:${kind === 'go' ? '#44D62C' : '#111827'};color:${kind === 'go' ? '#000' : '#d1d5db'}">${txt}</button>`;
+    let running = false, stopFlag = false;
+
+    async function run(items) {
+        running = true; stopFlag = false;
+        const res = { ok: [], failed: [], created: 0, linkChanged: [] };
+        sdbWorking++;
+        try {
+            for (let n = 0; n < items.length; n++) {
+                if (stopFlag) break;
+                const it = items[n];
+                box(`<div style="text-align:center;padding:18px"><div style="font-size:28px">⏳</div>
+                    <div style="font-weight:800;margin-top:8px">Creating PDF ${n + 1} of ${items.length}</div><div style="color:#44D62C;margin-top:4px">${esc(it.sku_no)}</div>
+                    <div style="height:8px;background:#1f2937;border-radius:6px;margin:14px auto 0;max-width:340px"><div style="height:8px;width:${Math.round(n / items.length * 100)}%;background:#44D62C;border-radius:6px"></div></div>
+                    <div style="color:#6b7280;font-size:11px;margin:8px 0 14px">${res.ok.length} done${res.failed.length ? ` · ${res.failed.length} failed` : ''} · keep this tab open</div>${btn('pg-stop', 'Stop after this one')}</div>`, 460);
+                document.getElementById('pg-stop').onclick = () => { stopFlag = true; document.getElementById('pg-stop').textContent = 'Stopping…'; };
+                try {
+                    const blob = await buildPdfBlob(it);
+                    const saved = await savePdf(it, blob);
+                    const link = `https://drive.google.com/file/d/${saved.id}/view`;
+                    if (saved.mode === 'created') res.created++;
+                    if (it.drive_pdf_url !== link) { it.drive_pdf_url = link; res.linkChanged.push(it.sku_no); }
+                    res.ok.push(it.sku_no);
+                } catch (e) { console.error('PDF failed for', it.sku_no, e); res.failed.push(`${it.sku_no} (${e.message})`); }
+            }
+            if (res.linkChanged.length) { sdbLastMutation = Date.now(); try { await saveData(); } catch (e) { console.error(e); } }
+        } finally { sdbWorking--; running = false; }
+        box(`<div style="font-size:17px;font-weight:900;margin-bottom:8px">${res.failed.length ? '⚠️' : '✅'} PDFs finished</div>
+            <div><b style="color:#86efac">${res.ok.length}</b> PDF${res.ok.length === 1 ? '' : 's'} saved to Drive (${res.ok.length - res.created} replaced in place, ${res.created} newly created).</div>
+            ${res.linkChanged.length ? `<div style="margin-top:6px;color:#9ca3af">New PDF link saved on: ${res.linkChanged.map(esc).join(', ')}</div>` : ''}
+            ${stopFlag ? '<div style="margin-top:6px;color:#fbbf24">You stopped the run — the remaining items were not processed.</div>' : ''}
+            ${res.failed.length ? `<div style="margin-top:8px;color:#f87171"><b>${res.failed.length}</b> failed: ${res.failed.map(esc).join(' · ')}<br>Tick them and run again.</div>` : ''}
+            <div style="display:flex;justify-content:flex-end;margin-top:16px">${btn('pg-close', 'Close', 'go')}</div>`);
+        document.getElementById('pg-close').onclick = () => overlay().remove();
+    }
+
+    window.createPdfsFromTicked = async function () {
+        if (!isFullAccess()) { showToast('🔒', 'View-only access.'); return; }
+        if (!driveSessionIsLive()) { showToast('🔒', 'Connect to Google first.'); return; }
+        if (running) { showToast('⏳', 'PDFs are already being created.'); return; }
+        // only ticked rows that are currently visible (rows hidden by a search never get included by accident)
+        let items = [...document.querySelectorAll('.consolidated-checkbox:checked')].filter(c => { const tr = c.closest('tr'); return !tr || tr.style.display !== 'none'; }).map(c => currentData.main_items[parseInt(c.value, 10)]).filter(Boolean);
+        let scope = 'ticked';
+        if (!items.length) {
+            items = currentData.main_items.filter(i => !i.drive_pdf_url); scope = 'none';
+            if (!items.length) { showToast('✅', 'Tick the items you want PDFs for. (Every item already has a PDF link.)'); return; }
+        }
+        const go = await askYesNo({
+            title: scope === 'none' ? `Create PDFs for the ${items.length} item(s) with no PDF yet?` : `Create PDFs for ${items.length} ticked item(s)?`,
+            sub: `Each PDF is built in your browser (about 20–40 seconds each) and saved to its category folder in Drive, named "SKU — Description.pdf". If the item already has a PDF it is replaced in place and its Drive link stays the same. Keep this tab open until it finishes — you can stop at any time.`,
+            yesText: 'Create PDFs', noText: 'Cancel'
+        });
+        if (!go) return;
+        run(items);
+    };
+    const dup = document.querySelector('#consolidated-view button[onclick^="duplicateSelected"]');
+    if (dup && !document.getElementById('pdfgen-list-btn')) {
+        const b = document.createElement('button');
+        b.id = 'pdfgen-list-btn'; b.setAttribute('onclick', 'createPdfsFromTicked()'); b.className = dup.className;
+        b.title = 'Create the PDF in Drive for the ticked items (replaces the old PDF)';
+        b.innerHTML = '☁ Create PDFs';
+        dup.parentElement.insertBefore(b, dup);
+    }
+    const st = document.createElement('style');
+    st.textContent = 'body.viewer-mode [onclick^="createPdfsFromTicked"] { display: none !important; }';
+    document.head.appendChild(st);
+})();
+
+// ============================================================
+// IMPROVEMENTS: (1) 🔍 zoom button on every editor photo  (2) 📦 Packaging group in the 🏠 menu
+//               (3) product-type / size filter beside the search bar
+// ============================================================
+(function installImprovements() {
+    const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    // ---------- (1) zoom button on editor photos ----------
+    const bigSrc = src => String(src || '').replace(/([?&]sz=)w\d+/, '$1w1600');
+    function decorateEditorZoom() {
+        const c = document.getElementById('editor-form-container'); if (!c) return;
+        c.querySelectorAll('img').forEach(img => {
+            const src = img.getAttribute('src') || ''; if (!src) return;
+            const host = img.closest('.paste-target') || img.parentElement; if (!host) return;
+            if (host.querySelector(':scope > .ez-zoom-btn')) return;
+            if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+            const b = document.createElement('button');
+            b.type = 'button'; b.className = 'ez-zoom-btn'; b.title = 'Zoom this photo'; b.textContent = '🔍';
+            b.style.cssText = 'position:absolute;top:3px;right:3px;z-index:5;width:20px;height:20px;padding:0;border-radius:50%;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.45);font-size:11px;line-height:18px;text-align:center;cursor:zoom-in';
+            b.onclick = e => { e.stopPropagation(); e.preventDefault(); openZoom(bigSrc(img.getAttribute('src'))); };
+            host.appendChild(b);
+        });
+    }
+    (function watchEditor() {
+        const c = document.getElementById('editor-form-container'); if (!c) return;
+        let t = null;
+        new MutationObserver(() => { clearTimeout(t); t = setTimeout(() => { try { decorateEditorZoom(); } catch (e) { console.error(e); } }, 150); }).observe(c, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    })();
+
+    // ---------- (2) Packaging group in the 🏠 menu ----------
+    const PACK_IDS = ['section-master-carton', 'section-inner-case', 'section-gift-box', 'section-blister'];
+    window.renderEditorQuickNavMenu = function () {
+        const menu = document.getElementById('editor-quicknav-menu');
+        if (!menu || !editorItem) return;
+        const active = EDITOR_QUICKNAV_SECTIONS.filter(s => s.key === null || editorItem[s.key]);
+        const btn = (s, indent) => `<button onclick="scrollToSection('${s.id}');toggleEditorQuickNav();" class="w-full text-left ${indent ? 'pl-6 pr-2.5' : 'px-2.5'} py-1.5 rounded hover:bg-gray-800 cursor-pointer font-bold ${s.color}">${s.label}</button>`;
+        let html = '', packDone = false;
+        active.forEach(s => {
+            if (PACK_IDS.includes(s.id)) {
+                if (!packDone) {
+                    packDone = true;
+                    const first = active.find(x => PACK_IDS.includes(x.id));
+                    html += `<button onclick="scrollToSection('${first.id}');toggleEditorQuickNav();" class="w-full text-left px-2.5 py-1.5 mt-1 rounded hover:bg-gray-800 cursor-pointer font-black text-amber-300 border-t border-gray-800">📦 Packaging</button>`;
+                }
+                html += btn(s, true);
+            } else html += btn(s, false);
+        });
+        menu.innerHTML = html || `<div class="px-2.5 py-1.5 text-gray-500">No sections found.</div>`;
+    };
+
+    // ---------- (3) product-type + size filter ----------
+    const TYPES = [
+        ['ICM', /\bICM\b/i], ['Retractable', /retractable/i],
+        ['Ratchet Tie-Down (non-retractable)', d => /ratchet/i.test(d) && /tie[- ]?down|heavy duty ratchet/i.test(d) && !/retractable/i.test(d)],
+        ['E-Track', /e-?track/i], ['Tow / Recovery Strap', /tow strap|recovery tow/i], ['Kinetic Recovery Rope', /kinetic|recovery rope/i],
+        ['Soft Shackle', /soft shackle/i], ['Drop Hitch', /drop hitch/i], ['Hitch Receiver / Ball Hitch', /hitch receiver|tri ball|dual ball|shackle hitch/i],
+        ['Hitch Pin / Tightener / Cover', /hitch (pin|tight|cover)|hitch-pin/i], ['Wheel Chock', /chock/i], ['Lasso / Basket Straps', /lasso|basket strap/i],
+        ['Lashing / Bungee / Cargo', /lashing|bungee|cargo (net|bar|bag)|rooftop cargo/i], ['Transom Straps', /transom/i],
+        ['Vehicle Tie-Down / Car Carrier', /vehicle tie|car carrier|car ramps|transport kit|car tie/i], ['Tire Tools', /\btire\b|deflator|gauge|inflat/i],
+        ['Trailer Lock / Coupler', /trailer (coupler|lock)|coupling/i], ['Winch Rope', /winch/i], ['Shovel / Hiking / Shower', /shovel|hiking|shower/i],
+        ['Retail (Walmart / Sams / AutoZone)', /walmart|sams|autozone|retail/i], ['EU / UK Compliance version', /EU\s*\/\s*UK/i]
+    ];
+    const SIZE_RE = /(\d+(?:\.\d+)?)\s*(?:IN|")\s*X\s*(\d+(?:\.\d+)?)\s*(?:FT|')/gi;
+    function facetsOf(it) {
+        const d = String((it && it.description) || '');
+        const types = TYPES.filter(([, t]) => typeof t === 'function' ? t(d) : t.test(d)).map(([n]) => n);
+        const sizes = []; let m; SIZE_RE.lastIndex = 0;
+        while ((m = SIZE_RE.exec(d))) { const s = `${parseFloat(m[1])}IN x ${parseFloat(m[2])}FT`; if (!sizes.includes(s)) sizes.push(s); }
+        return { types, sizes };
+    }
+    const F = { types: new Set(), sizes: new Set() };
+    const active = () => F.types.size + F.sizes.size;
+    function itemPasses(it) {
+        if (!active()) return true;
+        const f = facetsOf(it);
+        if (F.types.size && !f.types.some(t => F.types.has(t))) return false;
+        if (F.sizes.size && !f.sizes.some(s => F.sizes.has(s))) return false;
+        return true;
+    }
+    function applyFilter() {
+        const q = (document.getElementById('consolidated-search') || {}).value || '';
+        const tokens = q.toLowerCase().trim().split(/\s+/).filter(Boolean);
+        const rows = document.querySelectorAll('#consolidated-grid tr');
+        const noResults = document.getElementById('consolidated-no-results');
+        let visible = 0;
+        rows.forEach(row => {
+            const text = row.textContent.toLowerCase();
+            const idx = parseInt(row.getAttribute('data-idx'), 10);
+            const it = Number.isFinite(idx) ? currentData.main_items[idx] : null;
+            const show = tokens.every(t => text.includes(t)) && (!it || itemPasses(it));
+            row.style.display = show ? '' : 'none';
+            if (show) visible++;
+        });
+        if (noResults) noResults.classList.toggle('hidden', visible > 0 || (!tokens.length && !active()));
+        const cnt = document.getElementById('cf-count');
+        if (cnt) cnt.textContent = (tokens.length || active()) ? `${visible} of ${rows.length} shown` : '';
+        const b = document.getElementById('cf-btn');
+        if (b) { b.innerHTML = `🏷 Filter${active() ? ` <span style="background:#44D62C;color:#000;border-radius:9px;padding:0 6px;margin-left:3px">${active()}</span>` : ''} ▾`; }
+    }
+    window.filterConsolidated = function () { applyFilter(); };
+    (function hookBuild() {
+        const orig = window.buildConsolidatedView;
+        window.buildConsolidatedView = function () { const r = orig.apply(this, arguments); try { applyFilter(); renderPanel(); } catch (e) { console.error(e); } return r; };
+    })();
+
+    function renderPanel() {
+        const p = document.getElementById('cf-panel'); if (!p) return;
+        const cnt = { types: new Map(), sizes: new Map() };
+        (currentData.main_items || []).forEach(it => { const f = facetsOf(it); f.types.forEach(t => cnt.types.set(t, (cnt.types.get(t) || 0) + 1)); f.sizes.forEach(s => cnt.sizes.set(s, (cnt.sizes.get(s) || 0) + 1)); });
+        const typeOrder = TYPES.map(([n]) => n).filter(n => cnt.types.has(n));
+        const sizes = [...cnt.sizes.keys()].sort((a, b) => cnt.sizes.get(b) - cnt.sizes.get(a) || parseFloat(a) - parseFloat(b));
+        const line = (kind, name, n) => `<label style="display:flex;align-items:center;gap:8px;padding:3px 4px;cursor:pointer;border-radius:5px"><input type="checkbox" data-k="${kind}" data-v="${esc(name)}" ${F[kind].has(name) ? 'checked' : ''} style="accent-color:#44D62C"><span style="flex:1">${esc(name)}</span><span style="color:#6b7280;font-size:11px">${n}</span></label>`;
+        p.innerHTML = `<div style="display:flex;gap:18px;flex-wrap:wrap">
+            <div style="min-width:230px;flex:1"><div style="font-weight:800;font-size:10px;letter-spacing:.08em;color:#9ca3af;text-transform:uppercase;margin-bottom:4px">Product type</div>${typeOrder.map(n => line('types', n, cnt.types.get(n))).join('')}</div>
+            <div style="min-width:150px"><div style="font-weight:800;font-size:10px;letter-spacing:.08em;color:#9ca3af;text-transform:uppercase;margin-bottom:4px">Size (from description)</div>${sizes.map(n => line('sizes', n, cnt.sizes.get(n))).join('')}</div></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;border-top:1px solid #1f2a1f;padding-top:8px"><span style="color:#6b7280;font-size:11px">Several in the same group = either one. A type + a size = both (e.g. Retractable + 1IN x 10FT).</span><a id="cf-clear" style="color:#44D62C;cursor:pointer;font-weight:700;font-size:12px">Clear filters</a></div>`;
+        p.querySelectorAll('input[data-k]').forEach(cb => cb.onchange = () => { const s = F[cb.dataset.k]; cb.checked ? s.add(cb.dataset.v) : s.delete(cb.dataset.v); applyFilter(); });
+        p.querySelector('#cf-clear').onclick = () => { F.types.clear(); F.sizes.clear(); renderPanel(); applyFilter(); };
+    }
+    (function addUi() {
+        const bar = document.querySelector('#consolidated-view .cs-bar'); if (!bar || document.getElementById('cf-btn')) return;
+        const wrap = bar.parentElement;
+        const clear = [...bar.querySelectorAll('button')].find(b => /Clear/.test(b.textContent));
+        const cnt = document.createElement('span'); cnt.id = 'cf-count'; cnt.style.cssText = 'color:#6b7280;font-size:11px;white-space:nowrap';
+        const btn = document.createElement('button'); btn.id = 'cf-btn'; btn.type = 'button';
+        btn.style.cssText = 'color:#d1d5db;font-size:12px;font-weight:700;border:1px solid #2a3a2a;border-radius:8px;padding:4px 10px;cursor:pointer;white-space:nowrap;background:#0a110a';
+        btn.innerHTML = '🏷 Filter ▾';
+        if (clear) { clear.before(cnt); clear.before(btn); } else { bar.appendChild(cnt); bar.appendChild(btn); }
+        const panel = document.createElement('div'); panel.id = 'cf-panel'; panel.className = 'hidden';
+        panel.style.cssText = 'position:absolute;right:0;top:100%;margin-top:4px;z-index:61;background:#050805;border:1px solid #1f3a1f;border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.7);padding:14px;color:#e5e7eb;font-size:12px;max-height:60vh;overflow:auto;width:min(620px,92vw)';
+        wrap.appendChild(panel);
+        btn.onclick = e => { e.stopPropagation(); panel.classList.toggle('hidden'); if (!panel.classList.contains('hidden')) renderPanel(); };
+        document.addEventListener('click', e => { if (!panel.classList.contains('hidden') && !panel.contains(e.target) && e.target !== btn) panel.classList.add('hidden'); });
+    })();
+    try { decorateEditorZoom(); } catch (e) {}
 })();
 </script>
 </body>
