@@ -7967,20 +7967,24 @@ function tryDeepLink() {
     async function loadPhotoData(url) {
         const m = DRIVE_RE.exec(url || ''); if (!m) return url;
         const id = m[1]; if (photoCache.has(id)) return photoCache.get(id);
+        const p = (async () => {
         let out = url;
         try {
             const res = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + gdriveToken } });
             if (!res.ok) throw new Error('HTTP ' + res.status);
             const blob = await res.blob();
             const bmp = await createImageBitmap(blob);
-            const k = Math.min(1, 1500 / bmp.width), c = document.createElement('canvas');
+            const k = Math.min(1, 1100 / bmp.width), c = document.createElement('canvas');
             c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
             const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height);
             out = c.toDataURL('image/jpeg', 0.88);
         } catch (e) { console.warn('PDF photo not loaded', id, e.message); }
-        photoCache.set(id, out);
-        if (photoCache.size > 160) photoCache.delete(photoCache.keys().next().value);
         return out;
+        })();
+        photoCache.set(id, p);                                   // cache the promise: identical photos (shared REF2 etc.) download once, even in parallel
+        if (photoCache.size > 160) photoCache.delete(photoCache.keys().next().value);
+        p.then(o => { if (o === url) photoCache.delete(id); });  // do not keep failures
+        return p;
     }
     window.__pdfPhotoLoader = loadPhotoData;                     // (replaceable for testing)
     const waitImages = root => Promise.all([...root.querySelectorAll('img')].map(img => img.complete && img.naturalWidth ? null
@@ -8005,8 +8009,8 @@ function tryDeepLink() {
             box.querySelectorAll('.report-page').forEach(p => { p.style.contentVisibility = 'visible'; });
             // swap every Drive photo for a downloaded, shrunken copy (same position/size, so the layout does not change)
             const imgs = [...box.querySelectorAll('img')].filter(i => DRIVE_RE.test(i.getAttribute('src') || ''));
-            for (let i = 0; i < imgs.length; i += 4) {
-                await Promise.all(imgs.slice(i, i + 4).map(async img => { img.removeAttribute('crossorigin'); img.src = await window.__pdfPhotoLoader(img.getAttribute('src')); }));
+            for (let i = 0; i < imgs.length; i += 10) {
+                await Promise.all(imgs.slice(i, i + 10).map(async img => { img.removeAttribute('crossorigin'); img.src = await window.__pdfPhotoLoader(img.getAttribute('src')); }));
             }
             await waitImages(box);
             const pages = [...box.querySelectorAll('.report-page > div[style*="background:#fff"]')];
@@ -8016,10 +8020,10 @@ function tryDeepLink() {
             for (const el of pages) {
                 Object.assign(el.style, { display: 'flex', flexDirection: 'column', width: '816px', boxSizing: 'border-box', overflow: 'hidden', borderRadius: '0', boxShadow: 'none', height: H + 'px', minHeight: H + 'px' });
                 const W = el.offsetWidth;
-                const canvas = await window.html2canvas(el, { scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false, width: W, height: H, windowWidth: 1100 });
+                const canvas = await window.html2canvas(el, { scale: 1.5, backgroundColor: '#ffffff', useCORS: true, logging: false, width: W, height: H, windowWidth: 1100 });
                 const ptW = 612, ptH = ptW * H / W;
                 if (!pdf) pdf = new jsPDF({ unit: 'pt', format: [ptW, ptH], compress: true }); else pdf.addPage([ptW, ptH]);
-                pdf.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, ptW, ptH);
+                pdf.addImage(canvas.toDataURL('image/jpeg', 0.9), 'JPEG', 0, 0, ptW, ptH);
                 const k = ptW / W, base = el.getBoundingClientRect();
                 el.querySelectorAll('a').forEach(a => {
                     const url = a.getAttribute('href') || a.getAttribute('data-href');
@@ -8130,8 +8134,37 @@ function tryDeepLink() {
         if (!go) return;
         run(items);
     };
+    // paste a list of SKUs (one per line / comma / tab separated) and create their PDFs, no ticking needed
+    window.createPdfsFromList = function () {
+        if (!isFullAccess()) { showToast('🔒', 'View-only access.'); return; }
+        if (!driveSessionIsLive()) { showToast('🔒', 'Connect to Google first.'); return; }
+        if (running) { showToast('⏳', 'PDFs are already being created.'); return; }
+        box(`<div style="font-size:16px;font-weight:900;margin-bottom:6px">📋 Create PDFs from a SKU list</div>
+            <div style="color:#9ca3af;margin-bottom:10px">Paste SKUs below (one per line, or separated by commas/spaces). Every item found gets its PDF created or replaced.</div>
+            <textarea id="pg-list" rows="10" style="width:100%;background:#111827;border:1px solid #374151;border-radius:8px;color:#e5e7eb;padding:8px;font-family:monospace;font-size:12px" placeholder="TD-RSRE1X10-RED&#10;TD-RSRE1X102A-W&#10;..."></textarea>
+            <div id="pg-list-info" style="color:#9ca3af;margin-top:6px;min-height:16px"></div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">${btn('pg-list-cancel', 'Cancel')}${btn('pg-list-go', 'Create PDFs', 'go')}</div>`, 560);
+        const ta = document.getElementById('pg-list'), info = document.getElementById('pg-list-info');
+        const resolve = () => {
+            const want = [...new Set(ta.value.split(/[\s,;]+/).map(s => s.trim().toLowerCase()).filter(Boolean))];
+            const bySku = new Map(currentData.main_items.map(i => [String(i.sku_no || '').trim().toLowerCase(), i]));
+            return { items: want.map(s => bySku.get(s)).filter(Boolean), missing: want.filter(s => !bySku.has(s)) };
+        };
+        ta.oninput = () => { const r = resolve(); info.innerHTML = `${r.items.length} item(s) found` + (r.missing.length ? ` · <span style="color:#f87171">not found: ${r.missing.map(esc).join(', ')}</span>` : ''); };
+        document.getElementById('pg-list-cancel').onclick = () => overlay().remove();
+        document.getElementById('pg-list-go').onclick = () => {
+            const r = resolve();
+            if (!r.items.length) { info.innerHTML = '<span style="color:#f87171">No matching SKUs yet.</span>'; return; }
+            run(r.items);
+        };
+        ta.focus();
+    };
     const dup = document.querySelector('#consolidated-view button[onclick^="duplicateSelected"]');
     if (dup && !document.getElementById('pdfgen-list-btn')) {
+        const b2 = document.createElement('button');
+        b2.id = 'pdfgen-paste-btn'; b2.setAttribute('onclick', 'createPdfsFromList()'); b2.className = dup.className;
+        b2.title = 'Paste a list of SKUs and create their PDFs'; b2.innerHTML = '📋 PDFs from SKU List';
+        dup.parentElement.insertBefore(b2, dup);
         const b = document.createElement('button');
         b.id = 'pdfgen-list-btn'; b.setAttribute('onclick', 'createPdfsFromTicked()'); b.className = dup.className;
         b.title = 'Create the PDF in Drive for the ticked items (replaces the old PDF)';
@@ -8139,7 +8172,7 @@ function tryDeepLink() {
         dup.parentElement.insertBefore(b, dup);
     }
     const st = document.createElement('style');
-    st.textContent = 'body.viewer-mode [onclick^="createPdfsFromTicked"] { display: none !important; }';
+    st.textContent = 'body.viewer-mode [onclick^="createPdfsFromTicked"], body.viewer-mode [onclick^="createPdfsFromList"] { display: none !important; }';
     document.head.appendChild(st);
 })();
 
