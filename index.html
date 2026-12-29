@@ -8386,12 +8386,14 @@ function tryDeepLink() {
             const live = () => (currentData.main_items || []).find(x => String(x.id) === String(itemRef.id)) || itemRef;
             let item = live();
             const folder = await window.__specPdf.resolveFolder(item);
+            const goList = () => { try { switchSheet('consolidated'); } catch (e) { } };
+            goList();
             const want = await askYesNo({
-                title: 'Upload the PDF report to Drive?',
-                sub: `${sku} was saved. Create its spec-sheet PDF now and file it in the ${folder.name} folder? Choose "Not now" if the entry is not complete yet — you can create the PDF later from the Multiple Report Generator.`,
-                yesText: 'Upload PDF', noText: 'Not now'
+                title: 'Spec sheet PDF',
+                sub: `${sku} was saved. Do you want the app to create the PDF and upload it to Drive automatically (${folder.name} folder), or add the PDF link manually in the Spec Sheet column? You will stay on the Consolidated Manager either way.`,
+                yesText: 'Upload automatically', noText: 'Add manually'
             });
-            if (!want) { showToast('ℹ️', `Saved without a PDF: ${sku}`); return; }
+            if (!want) { goList(); showToast('ℹ️', `${sku} saved. Add its PDF link in the Spec Sheet column (or use the Multiple Report Generator later).`, null, null, 10000); return; }
             const existing = await findExisting(item, folder.id);
             let mode = 'created';
             if (existing) {
