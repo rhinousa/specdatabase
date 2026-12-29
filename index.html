@@ -8386,14 +8386,12 @@ function tryDeepLink() {
             const live = () => (currentData.main_items || []).find(x => String(x.id) === String(itemRef.id)) || itemRef;
             let item = live();
             const folder = await window.__specPdf.resolveFolder(item);
-            const goList = () => { try { switchSheet('consolidated'); } catch (e) { } };
-            goList();
             const want = await askYesNo({
                 title: 'Spec sheet PDF',
-                sub: `${sku} was saved. Do you want the app to create the PDF and upload it to Drive automatically (${folder.name} folder), or add the PDF link manually in the Spec Sheet column? You will stay on the Consolidated Manager either way.`,
+                sub: `${sku} was saved. Do you want the app to create the PDF and upload it to Drive automatically (${folder.name} folder), or add the PDF link manually in the Spec Sheet column? The Consolidated Manager opens after this.`,
                 yesText: 'Upload automatically', noText: 'Add manually'
             });
-            if (!want) { goList(); showToast('ℹ️', `${sku} saved. Add its PDF link in the Spec Sheet column (or use the Multiple Report Generator later).`, null, null, 10000); return; }
+            if (!want) { showToast('ℹ️', `${sku} saved. Add its PDF link in the Spec Sheet column (or use the Multiple Report Generator later).`, null, null, 10000); return; }
             const existing = await findExisting(item, folder.id);
             let mode = 'created';
             if (existing) {
@@ -8439,8 +8437,17 @@ function tryDeepLink() {
 
     const orig = window.finalizeSubmitToConsolidated;
     window.finalizeSubmitToConsolidated = async function () {
-        const res = await orig.apply(this, arguments);
-        if (res && res.ok && res.item) setTimeout(() => run(res.item), 900);
+        // hold the automatic jump to the Consolidated Manager until the PDF question has been answered (in the editor)
+        const realSwitch = window.switchSheet; let hold = true, wanted = false;
+        window.switchSheet = function (k) { if (hold && k === 'consolidated') { wanted = true; return; } return realSwitch.apply(this, arguments); };
+        let res;
+        try {
+            res = await orig.apply(this, arguments);
+            if (res && res.ok && res.item) { try { hideSubmitBusy(); } catch (e) { } await run(res.item); }
+        } finally {
+            hold = false; window.switchSheet = realSwitch;
+            if (wanted || (res && res.ok)) setTimeout(() => { try { realSwitch('consolidated'); } catch (e) { } }, 200);
+        }
         return res;
     };
 })();
