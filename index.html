@@ -8386,6 +8386,12 @@ function tryDeepLink() {
             const live = () => (currentData.main_items || []).find(x => String(x.id) === String(itemRef.id)) || itemRef;
             let item = live();
             const folder = await window.__specPdf.resolveFolder(item);
+            const want = await askYesNo({
+                title: 'Upload the PDF report to Drive?',
+                sub: `${sku} was saved. Create its spec-sheet PDF now and file it in the ${folder.name} folder? Choose "Not now" if the entry is not complete yet — you can create the PDF later from the Multiple Report Generator.`,
+                yesText: 'Upload PDF', noText: 'Not now'
+            });
+            if (!want) { showToast('ℹ️', `Saved without a PDF: ${sku}`); return; }
             const existing = await findExisting(item, folder.id);
             let mode = 'created';
             if (existing) {
