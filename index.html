@@ -1334,6 +1334,8 @@ async function fetchSheetData() {
     const idxUPC     = col('upc');
     // Priority SKU = the current tier column ("Tier - Updated Fulfil ...", column E). The old "ABC Class" column is outdated and only a fallback.
     const idxABC     = (() => { const t = colHeaders.findIndex(h => h.startsWith('tier')); return t >= 0 ? t : col('abc class'); })();
+    // Category = column J of the catalogue ("Category (RG / AC / TO / CA / BO / TR / RM)"): decides which Drive folder the PDF goes to.
+    const idxCat     = (() => { const t = colHeaders.findIndex(h => h.startsWith('category')); return t >= 0 ? t : 9; })();
     const idxGBL     = col('gift box length cm');
     const idxGBW     = col('gift box width cm');
     const idxGBH     = col('gift box height cm');
@@ -1363,6 +1365,7 @@ async function fetchSheetData() {
             asin        : clean(r[idxASIN]),
             upc         : clean(r[idxUPC]),
             priority_sku: clean(r[idxABC]),
+            category    : clean(r[idxCat]),
             gb_l        : num(r[idxGBL]),
             gb_w        : num(r[idxGBW]),
             gb_h        : num(r[idxGBH]),
@@ -8050,9 +8053,22 @@ function tryDeepLink() {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return id;
     }
-    async function savePdf(item, blob) {
-        const name = safeFileName(item), cat = getCategoryFromSKU(item.sku_no);
-        const folderId = cat ? CATEGORY_FOLDER_IDS[cat] : PDF_FOLDER_ID;
+    // Folder for an item's PDF: catalogue column J first, then the SKU prefix, else the PDF root folder.
+    async function resolveFolder(item) {
+        let cat = null;
+        try {
+            const map = await fetchSheetData(); const sku = String(item.sku_no || '').trim();
+            let row = map[sku]; if (!row) { const k = Object.keys(map).find(x => x.trim().toLowerCase() === sku.toLowerCase()); if (k) row = map[k]; }
+            if (row && row.category) cat = String(row.category).trim().toUpperCase();
+        } catch (e) { console.warn('Catalogue category lookup failed', e.message); }
+        if (cat && CATEGORY_FOLDER_IDS[cat]) return { id: CATEGORY_FOLDER_IDS[cat], name: cat, from: 'catalogue' };
+        const p = getCategoryFromSKU(item.sku_no);
+        if (p) return { id: CATEGORY_FOLDER_IDS[p], name: p, from: 'sku' };
+        return { id: PDF_FOLDER_ID, name: 'main PDF folder', from: 'root' };
+    }
+    async function savePdf(item, blob, folderOverride) {
+        const name = safeFileName(item);
+        const folderId = folderOverride || (await resolveFolder(item)).id;
         let id = fileIdOf(item.drive_pdf_url), mode = 'replaced';
         if (id) { try { await patchContent(id, blob); return { id, mode }; } catch (e) { console.warn('In-place update failed, looking by name', e.message); id = null; } }
         const q = encodeURIComponent(`name='${name.replace(/'/g, "\\'")}' and '${folderId}' in parents and trashed=false and mimeType='application/pdf'`);
@@ -8070,7 +8086,7 @@ function tryDeepLink() {
         try { await gdriveFetch(`https://www.googleapis.com/drive/v3/files/${f.id}/permissions?supportsAllDrives=true`, 'POST', { role: 'reader', type: 'anyone' }); } catch (e) { console.warn('Could not open sharing on the new PDF', e.message); }
         return { id: f.id, mode: 'created' };
     }
-    window.__specPdf = { buildPdfBlob, savePdf };
+    window.__specPdf = { buildPdfBlob, savePdf, resolveFolder, safeFileName, fileIdOf, patchContent };
 
     // ---- UI ----
     function overlay() {
@@ -8139,7 +8155,7 @@ function tryDeepLink() {
         if (!isFullAccess()) { showToast('🔒', 'View-only access.'); return; }
         if (!driveSessionIsLive()) { showToast('🔒', 'Connect to Google first.'); return; }
         if (running) { showToast('⏳', 'PDFs are already being created.'); return; }
-        box(`<div style="font-size:16px;font-weight:900;margin-bottom:6px">📋 Create PDFs from a SKU list</div>
+        box(`<div style="font-size:16px;font-weight:900;margin-bottom:6px">📋 Multiple Report Generator</div>
             <div style="color:#9ca3af;margin-bottom:10px">Paste SKUs below (one per line, or separated by commas/spaces). Every item found gets its PDF created or replaced.</div>
             <textarea id="pg-list" rows="10" style="width:100%;background:#111827;border:1px solid #374151;border-radius:8px;color:#e5e7eb;padding:8px;font-family:monospace;font-size:12px" placeholder="TD-RSRE1X10-RED&#10;TD-RSRE1X102A-W&#10;..."></textarea>
             <div id="pg-list-info" style="color:#9ca3af;margin-top:6px;min-height:16px"></div>
@@ -8160,16 +8176,11 @@ function tryDeepLink() {
         ta.focus();
     };
     const dup = document.querySelector('#consolidated-view button[onclick^="duplicateSelected"]');
-    if (dup && !document.getElementById('pdfgen-list-btn')) {
+    if (dup && !document.getElementById('pdfgen-paste-btn')) {
         const b2 = document.createElement('button');
         b2.id = 'pdfgen-paste-btn'; b2.setAttribute('onclick', 'createPdfsFromList()'); b2.className = dup.className;
-        b2.title = 'Paste a list of SKUs and create their PDFs'; b2.innerHTML = '📋 PDFs from SKU List';
+        b2.title = 'Paste a list of SKUs and create / replace their PDF reports in Drive'; b2.innerHTML = '📋 Multiple Report Generator';
         dup.parentElement.insertBefore(b2, dup);
-        const b = document.createElement('button');
-        b.id = 'pdfgen-list-btn'; b.setAttribute('onclick', 'createPdfsFromTicked()'); b.className = dup.className;
-        b.title = 'Create the PDF in Drive for the ticked items (replaces the old PDF)';
-        b.innerHTML = '☁ Create PDFs';
-        dup.parentElement.insertBefore(b, dup);
     }
     const st = document.createElement('style');
     st.textContent = 'body.viewer-mode [onclick^="createPdfsFromTicked"], body.viewer-mode [onclick^="createPdfsFromList"] { display: none !important; }';
@@ -8314,10 +8325,8 @@ function tryDeepLink() {
 })();
 
 // ============================================================
-// (A) EDITOR PHOTO VIEWER: magnifier cursor on hover, click = plain full-size view (no zoom lens)
-// (B) RECOLOR TOOL: 🎨 button on editor photos. Click the strap/button, pick a new color, save as a NEW photo
-//     (the original Drive photo is never deleted — duplicated items share photo files).
-// ============================================================
+// EDITOR PHOTO VIEWER: magnifier cursor on hover, click = plain full-size view (no zoom lens)
+// // ============================================================
 (function installRecolorAndViewer() {
     // ---------- (A) viewer ----------
     const css = document.createElement('style');
@@ -8340,166 +8349,92 @@ function tryDeepLink() {
         const src = img.getAttribute('src'); if (src) viewPhoto(src);
     });
 
-    // ---------- (B) recolor ----------
-    const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
-    function rgb2hsl(r, g, b) {
-        r /= 255; g /= 255; b /= 255;
-        const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
-        let h = 0, s = 0;
-        if (d > 1e-6) {
-            s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
-            if (mx === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6; else if (mx === g) h = ((b - r) / d + 2) / 6; else h = ((r - g) / d + 4) / 6;
-        }
-        return [h, s, l];
-    }
-    function hue2rgb(p, q, t) { if (t < 0) t += 1; if (t > 1) t -= 1; if (t < 1 / 6) return p + (q - p) * 6 * t; if (t < 1 / 2) return q; if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6; return p; }
-    function hsl2rgb(h, s, l) {
-        if (s < 1e-6) { const v = l * 255; return [v, v, v]; }
-        const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
-        return [hue2rgb(p, q, h + 1 / 3) * 255, hue2rgb(p, q, h) * 255, hue2rgb(p, q, h - 1 / 3) * 255];
-    }
-    const hex2rgb = hx => { const m = /^#?([0-9a-f]{6})$/i.exec(hx); const n = m ? parseInt(m[1], 16) : 0; return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
-    function sampleAt(data, w, h, x, y, rad) {
-        let r = 0, g = 0, b = 0, n = 0;
-        for (let yy = Math.max(0, y - rad); yy <= Math.min(h - 1, y + rad); yy++)
-            for (let xx = Math.max(0, x - rad); xx <= Math.min(w - 1, x + rad); xx++) { const i = (yy * w + xx) * 4; r += data[i]; g += data[i + 1]; b += data[i + 2]; n++; }
-        const [hh, s, l] = rgb2hsl(r / n, g / n, b / n); return { h: hh, s, l };
-    }
-    function matchWeights(data, w, h, sample, range, px, py, connected) {
-        const n = w * h, out = new Float32Array(n), colored = sample.s >= 0.22;
-        const T = colored ? 0.02 + range / 100 * 0.18 : 0.05 + range / 100 * 0.35;
-        for (let p = 0; p < n; p++) {
-            const i = p * 4; const [hh, s, l] = rgb2hsl(data[i], data[i + 1], data[i + 2]);
-            let wt = 0;
-            if (colored) { if (s > 0.15) { let dh = Math.abs(hh - sample.h); dh = Math.min(dh, 1 - dh); if (dh < T) wt = 1 - Math.pow(dh / T, 3); } }
-            else if (s < 0.25) { const dl = Math.abs(l - sample.l); if (dl < T) wt = 1 - Math.pow(dl / T, 3); }
-            out[p] = wt;
-        }
-        if (!connected) return out;
-        const keep = new Uint8Array(n), stack = [py * w + px];
-        if (out[stack[0]] <= 0.05) return new Float32Array(n);
-        keep[stack[0]] = 1;
-        while (stack.length) {
-            const p = stack.pop(), x = p % w, y = (p / w) | 0;
-            const nb = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1];
-            for (const q of nb) if (q >= 0 && !keep[q] && out[q] > 0.05) { keep[q] = 1; stack.push(q); }
-        }
-        for (let p = 0; p < n; p++) if (!keep[p]) out[p] = 0;
-        return out;
-    }
-    function applyColor(src, dst, wts, sample, targetRgb) {
-        const [th, ts, tl] = rgb2hsl(targetRgb[0], targetRgb[1], targetRgb[2]);
-        const colored = sample.s >= 0.22;
-        for (let p = 0; p < wts.length; p++) {
-            const i = p * 4, wt = wts[p];
-            if (wt <= 0) { dst[i] = src[i]; dst[i + 1] = src[i + 1]; dst[i + 2] = src[i + 2]; dst[i + 3] = src[i + 3]; continue; }
-            const [, s, l] = rgb2hsl(src[i], src[i + 1], src[i + 2]);
-            const nl = clamp(l + (tl - sample.l), 0, 1);
-            const ns = ts < 0.05 ? 0 : colored ? clamp(ts * (s / Math.max(sample.s, 0.05)), 0, 1) : ts * 0.9;
-            const [r, g, b] = hsl2rgb(th, ns, nl);
-            dst[i] = src[i] + (r - src[i]) * wt; dst[i + 1] = src[i + 1] + (g - src[i + 1]) * wt; dst[i + 2] = src[i + 2] + (b - src[i + 2]) * wt; dst[i + 3] = src[i + 3];
-        }
-    }
-    window.__recolorCore = { rgb2hsl, hsl2rgb, sampleAt, matchWeights, applyColor };
+})();
 
-    const SWATCHES = [['Red', '#d62828'], ['Orange', '#f77f00'], ['Yellow', '#fcd116'], ['Green', '#2a9d3c'], ['Blue', '#1d5fd0'], ['Black', '#1a1a1a'], ['Grey', '#8d949e'], ['Camo', '#6b7a3a']];
-    function slotOf(host) {
-        const m = /setActiveTarget\('(\w+)',\s*(\d+),\s*'([^']+)'(?:,\s*(\d+))?\)/.exec(host.getAttribute('onclick') || ''); if (!m) return null;
-        return { type: m[1], key: m[3], sIdx: m[4] != null ? parseInt(m[4], 10) : null };
-    }
-    const getVal = s => s.type === 'main' ? editorItem[s.key] : s.type === 'sub' ? (editorItem.components[s.sIdx] || {}).component_photo : (editorItem.drawings[s.sIdx] || {}).photo;
-    function setVal(s, v) { if (s.type === 'main') editorItem[s.key] = v; else if (s.type === 'sub') editorItem.components[s.sIdx].component_photo = v; else editorItem.drawings[s.sIdx].photo = v; }
+// ============================================================
+// AUTO PDF ON SUBMIT: after an entry is submitted and verified, build its spec-sheet PDF and file it in the Drive
+// folder given by the catalogue's column J (Category). If a PDF already exists the user chooses Replace / Cancel.
+// The Drive link is then filled into the Spec Sheet column of the Consolidated Manager.
+// ============================================================
+(function installAutoPdfOnSubmit() {
+    const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    let busy = false;
 
-    async function openRecolor(slot) {
-        if (!driveSessionIsLive()) { showToast('🔒', 'Connect to Google Drive first (the recolored photo is saved there).'); return; }
-        const url = getVal(slot); if (!url) return;
-        showToast('⏳', 'Loading the photo…', null, null, 2500);
-        const dataUrl = await (window.__pdfPhotoLoader || (u => u))(url);
-        const img = new Image(); img.crossOrigin = 'anonymous';
-        try { await new Promise((ok, bad) => { img.onload = ok; img.onerror = () => bad(new Error('load')); img.src = dataUrl; }); } catch (e) { showToast('⚠️', 'Could not load that photo.'); return; }
-        const k = Math.min(1, 1400 / img.naturalWidth), W = Math.round(img.naturalWidth * k), H = Math.round(img.naturalHeight * k);
-        const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
-        const ctx = cv.getContext('2d', { willReadFrequently: true }); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); ctx.drawImage(img, 0, 0, W, H);
-        let base = ctx.getImageData(0, 0, W, H);
-        const work = ctx.createImageData(W, H); work.data.set(base.data);
-        let sample = null, click = null, target = hex2rgb('#d62828'), range = 35, connected = false, committed = 0;
-
-        const ov = document.createElement('div');
-        ov.style.cssText = 'position:fixed;inset:0;z-index:100004;background:rgba(0,0,0,.85);display:flex;align-items:center;justify-content:center;padding:14px';
-        ov.innerHTML = `<div style="background:#0b0f14;border:1px solid #2a3340;border-radius:14px;width:100%;max-width:980px;max-height:94vh;overflow:auto;padding:16px;color:#e5e7eb;font-size:12px">
-            <div style="font-size:15px;font-weight:900;margin-bottom:4px">🎨 Recolor photo</div>
-            <div style="color:#9ca3af;margin-bottom:10px">1) Click the strap (or the button) in the photo &nbsp; 2) Pick the new color &nbsp; 3) Adjust the range until only that part changes. The original photo is kept — this saves a new one.</div>
-            <div style="display:flex;gap:14px;flex-wrap:wrap">
-              <div style="flex:1 1 520px;min-width:0;text-align:center;background:#111827;border-radius:8px;padding:6px"><canvas id="rc-cv" style="max-width:100%;max-height:62vh;cursor:crosshair;border-radius:4px"></canvas></div>
-              <div style="flex:0 0 260px;display:flex;flex-direction:column;gap:10px">
-                <div><div style="font-weight:800;margin-bottom:5px">New color</div><div id="rc-sw" style="display:flex;flex-wrap:wrap;gap:5px"></div>
-                  <div style="display:flex;gap:6px;align-items:center;margin-top:6px"><input id="rc-col" type="color" value="#d62828" style="width:40px;height:28px;background:none;border:0;padding:0"><span style="color:#9ca3af">or pick any color</span></div></div>
-                <div><div style="font-weight:800">Range <span id="rc-rv" style="color:#44D62C">35</span></div><input id="rc-rg" type="range" min="1" max="100" value="35" style="width:100%"><div style="color:#6b7280;font-size:10px">Lower = only the exact color. Higher = more shades.</div></div>
-                <label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input id="rc-cn" type="checkbox"> Only the connected area I clicked</label>
-                <div id="rc-st" style="color:#fbbf24;min-height:30px">Click on the strap in the photo to start.</div>
-                <button id="rc-next" style="padding:8px;border-radius:8px;border:1px solid #374151;background:#111827;color:#d1d5db;font-weight:800;cursor:pointer">✔ Keep this &amp; recolor another part</button>
-                <button id="rc-reset" style="padding:8px;border-radius:8px;border:1px solid #374151;background:#111827;color:#d1d5db;font-weight:800;cursor:pointer">↺ Start over</button>
-                <div style="display:flex;gap:8px;margin-top:auto"><button id="rc-cancel" style="flex:1;padding:9px;border-radius:8px;border:1px solid #374151;background:#111827;color:#d1d5db;font-weight:800;cursor:pointer">Cancel</button><button id="rc-save" style="flex:1;padding:9px;border-radius:8px;border:1px solid #44D62C;background:#44D62C;color:#000;font-weight:900;cursor:pointer">Save photo</button></div>
-              </div></div></div>`;
-        document.body.appendChild(ov);
-        const $ = id => ov.querySelector('#' + id), view = $('rc-cv'); view.width = W; view.height = H; const vctx = view.getContext('2d');
-        SWATCHES.forEach(([n, hx]) => { const b = document.createElement('button'); b.title = n; b.style.cssText = `width:28px;height:28px;border-radius:50%;border:2px solid #374151;cursor:pointer;background:${hx}`; b.onclick = () => { target = hex2rgb(hx); $('rc-col').value = hx; redraw(); }; $('rc-sw').appendChild(b); });
-        $('rc-col').oninput = e => { target = hex2rgb(e.target.value); redraw(); };
-        $('rc-rg').oninput = e => { range = +e.target.value; $('rc-rv').textContent = range; redraw(); };
-        $('rc-cn').onchange = e => { connected = e.target.checked; redraw(); };
-        let pend = false;
-        function redraw() { if (pend) return; pend = true; requestAnimationFrame(() => { pend = false; render(); }); }
-        function render() {
-            if (sample) { const wts = matchWeights(base.data, W, H, sample, range, click.x, click.y, connected); applyColor(base.data, work.data, wts, sample, target); }
-            else work.data.set(base.data);
-            vctx.putImageData(work, 0, 0);
-        }
-        view.onclick = e => {
-            const r = view.getBoundingClientRect(), x = clamp(Math.floor((e.clientX - r.left) / r.width * W), 0, W - 1), y = clamp(Math.floor((e.clientY - r.top) / r.height * H), 0, H - 1);
-            sample = sampleAt(base.data, W, H, x, y, 3); click = { x, y };
-            $('rc-st').style.color = '#86efac'; $('rc-st').textContent = (sample.s >= 0.22 ? 'Colored part selected.' : 'Grey/black/white part selected — use a lower range and “connected area” if other parts change.');
-            render();
-        };
-        $('rc-next').onclick = () => { if (!sample) return; base.data.set(work.data); sample = null; committed++; $('rc-st').style.color = '#fbbf24'; $('rc-st').textContent = 'Kept. Click the next part (e.g. the release button).'; render(); };
-        $('rc-reset').onclick = () => { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); ctx.drawImage(img, 0, 0, W, H); base = ctx.getImageData(0, 0, W, H); work.data.set(base.data); sample = null; committed = 0; $('rc-st').textContent = 'Click on the strap in the photo to start.'; render(); };
-        $('rc-cancel').onclick = () => ov.remove();
-        $('rc-save').onclick = async () => {
-            if (sample) base.data.set(work.data); else if (!committed) { showToast('⚠️', 'Nothing was changed yet — click a part of the photo first.'); return; }
-            const sv = $('rc-save'); sv.disabled = true; sv.textContent = 'Saving…';
+    async function findExisting(item, folderId) {
+        const P = window.__specPdf;
+        const id = P.fileIdOf(item.drive_pdf_url);
+        if (id) {
             try {
-                ctx.putImageData(base, 0, 0);
-                const blob = await new Promise(ok => cv.toBlob(ok, 'image/jpeg', 0.92));
-                const fname = `${editorItem.sku_no || 'photo'}-${slot.key || 'photo'}-recolor-${Date.now()}.jpg`;
-                const newUrl = await uploadPhotoToDrive(blob, fname, null);        // null: never delete the old file (other items may share it)
-                if (getVal(slot) !== url) { showToast('⚠️', 'The photo slot changed while you were editing — not replaced.'); ov.remove(); return; }
-                setVal(slot, newUrl); renderEditorForm(); ov.remove();
-                showToast('✅', 'Recolored photo saved. Remember to submit the item.');
-            } catch (e) { console.error(e); showToast('⚠️', 'Could not save the recolored photo: ' + e.message); sv.disabled = false; sv.textContent = 'Save photo'; }
-        };
-        render();
+                const f = await gdriveFetch(`https://www.googleapis.com/drive/v3/files/${id}?fields=id,trashed,parents&supportsAllDrives=true`);
+                if (f && f.id && !f.trashed) return { id: f.id, parents: f.parents || [] };
+            } catch (e) { /* link is dead: fall through to a search by name */ }
+        }
+        const name = P.safeFileName(item);
+        const q = encodeURIComponent(`name='${name.replace(/'/g, "\\'")}' and '${folderId}' in parents and trashed=false and mimeType='application/pdf'`);
+        try {
+            const r = await gdriveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&supportsAllDrives=true&includeItemsFromAllDrives=true`);
+            if (r.files && r.files.length) return { id: r.files[0].id, parents: [folderId] };
+        } catch (e) { console.warn('PDF existence check failed', e.message); }
+        return null;
     }
-    window.openRecolor = openRecolor;
 
-    function decorate() {
-        const c = document.getElementById('editor-form-container'); if (!c || !isFullAccess()) return;
-        c.querySelectorAll('.paste-target').forEach(host => {
-            const img = host.querySelector('img'); if (!img || !(img.getAttribute('src') || '')) return;
-            if (host.querySelector(':scope > .rc-btn')) return;
-            const slot = slotOf(host); if (!slot || slot.type === 'drawing') return;
-            if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
-            const b = document.createElement('button');
-            b.type = 'button'; b.className = 'rc-btn'; b.title = 'Recolor this photo (strap / button)'; b.textContent = '🎨';
-            b.style.cssText = 'position:absolute;top:3px;right:3px;z-index:5;width:20px;height:20px;padding:0;border-radius:50%;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.45);font-size:11px;line-height:18px;text-align:center;cursor:pointer';
-            b.onclick = e => { e.stopPropagation(); e.preventDefault(); openRecolor(slot); };
-            host.appendChild(b);
-        });
+    async function run(itemRef) {
+        if (busy) return; busy = true;
+        const sku = itemRef.sku_no;
+        try {
+            if (!window.__specPdf || !isFullAccess() || !driveSessionIsLive()) return;
+            const live = () => (currentData.main_items || []).find(x => String(x.id) === String(itemRef.id)) || itemRef;
+            let item = live();
+            const folder = await window.__specPdf.resolveFolder(item);
+            const existing = await findExisting(item, folder.id);
+            let mode = 'created';
+            if (existing) {
+                const go = await askYesNo({
+                    title: 'A PDF for this item already exists',
+                    sub: `${sku} already has a spec-sheet PDF in Drive. Replace it with the version you just submitted? (Cancel keeps the existing PDF.)`,
+                    yesText: 'Replace', noText: 'Cancel'
+                });
+                if (!go) {
+                    item = live();
+                    const link = `https://drive.google.com/file/d/${existing.id}/view`;
+                    if (!item.drive_pdf_url) { item.drive_pdf_url = link; sdbLastMutation = Date.now(); try { await saveData(); } catch (e) { console.error(e); } try { buildConsolidatedView(); } catch (e) { } showToast('ℹ️', 'Kept the existing PDF and linked it to the item.'); }
+                    else showToast('ℹ️', 'Kept the existing PDF.');
+                    return;
+                }
+                mode = 'replaced';
+            }
+            showSubmitBusy(`${mode === 'replaced' ? 'Replacing' : 'Creating'} the PDF for ${sku} (folder: ${folder.name})…`);
+            sdbWorking++;
+            try {
+                item = live();
+                const blob = await window.__specPdf.buildPdfBlob(JSON.parse(JSON.stringify(item)));
+                let saved;
+                if (existing) {
+                    await window.__specPdf.patchContent(existing.id, blob); saved = { id: existing.id };
+                    if (!existing.parents.includes(folder.id)) {            // file sits in a different folder: move it to the column-J folder
+                        try { await gdriveFetch(`https://www.googleapis.com/drive/v3/files/${existing.id}?addParents=${folder.id}&removeParents=${existing.parents.join(',')}&supportsAllDrives=true`, 'PATCH', {}); } catch (e) { console.warn('Could not move PDF', e.message); }
+                    }
+                } else saved = await window.__specPdf.savePdf(item, blob, folder.id);
+                item = live();
+                item.drive_pdf_url = `https://drive.google.com/file/d/${saved.id}/view`;
+                sdbLastMutation = Date.now();
+                await saveData();
+            } finally { sdbWorking--; hideSubmitBusy(); }
+            try { buildConsolidatedView(); } catch (e) { }
+            showToast('✅', `PDF ${mode} in the ${folder.name} folder and linked in the Spec Sheet column: ${sku}`, null, null, 10000);
+        } catch (e) {
+            console.error('Auto PDF failed', e);
+            hideSubmitBusy();
+            showToast('⚠️', `The item was saved, but its PDF could not be created (${e.message}). Use the Multiple Report Generator to retry.`, null, null, 15000);
+        } finally { busy = false; }
     }
-    (function watch() {
-        const c = document.getElementById('editor-form-container'); if (!c) return;
-        let t = null;
-        new MutationObserver(() => { clearTimeout(t); t = setTimeout(() => { try { decorate(); } catch (e) { console.error(e); } }, 200); }).observe(c, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-    })();
-    try { decorate(); } catch (e) { }
+
+    const orig = window.finalizeSubmitToConsolidated;
+    window.finalizeSubmitToConsolidated = async function () {
+        const res = await orig.apply(this, arguments);
+        if (res && res.ok && res.item) setTimeout(() => run(res.item), 900);
+        return res;
+    };
 })();
 </script>
 </body>
