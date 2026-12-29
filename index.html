@@ -8312,6 +8312,195 @@ function tryDeepLink() {
     })();
     try { decorateEditorZoom(); } catch (e) {}
 })();
+
+// ============================================================
+// (A) EDITOR PHOTO VIEWER: magnifier cursor on hover, click = plain full-size view (no zoom lens)
+// (B) RECOLOR TOOL: 🎨 button on editor photos. Click the strap/button, pick a new color, save as a NEW photo
+//     (the original Drive photo is never deleted — duplicated items share photo files).
+// ============================================================
+(function installRecolorAndViewer() {
+    // ---------- (A) viewer ----------
+    const css = document.createElement('style');
+    css.textContent = '#editor-form-container .paste-target img{cursor:zoom-in}#editor-form-container .ez-zoom-btn{display:none!important}';
+    document.head.appendChild(css);
+    function viewPhoto(src) {
+        const big = String(src || '').replace(/([?&]sz=)w\d+/, '$1w1600');
+        const ov = document.createElement('div');
+        ov.style.cssText = 'position:fixed;inset:0;z-index:100005;background:rgba(0,0,0,.92);display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out';
+        ov.innerHTML = '<img style="max-width:94vw;max-height:92vh;object-fit:contain;border-radius:8px;box-shadow:0 25px 60px rgba(0,0,0,.8)"><button style="position:absolute;top:16px;right:20px;background:rgba(255,255,255,.12);border:none;color:#fff;font-size:22px;cursor:pointer;width:36px;height:36px;border-radius:50%">✕</button>';
+        ov.querySelector('img').src = big;
+        const close = () => { ov.remove(); document.removeEventListener('keydown', onKey, true); };
+        const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+        ov.onclick = close; document.addEventListener('keydown', onKey, true);
+        document.body.appendChild(ov);
+    }
+    document.addEventListener('click', e => {
+        const img = e.target && e.target.tagName === 'IMG' ? e.target : null;
+        if (!img || !img.closest('#editor-form-container .paste-target')) return;
+        const src = img.getAttribute('src'); if (src) viewPhoto(src);
+    });
+
+    // ---------- (B) recolor ----------
+    const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+    function rgb2hsl(r, g, b) {
+        r /= 255; g /= 255; b /= 255;
+        const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+        let h = 0, s = 0;
+        if (d > 1e-6) {
+            s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+            if (mx === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6; else if (mx === g) h = ((b - r) / d + 2) / 6; else h = ((r - g) / d + 4) / 6;
+        }
+        return [h, s, l];
+    }
+    function hue2rgb(p, q, t) { if (t < 0) t += 1; if (t > 1) t -= 1; if (t < 1 / 6) return p + (q - p) * 6 * t; if (t < 1 / 2) return q; if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6; return p; }
+    function hsl2rgb(h, s, l) {
+        if (s < 1e-6) { const v = l * 255; return [v, v, v]; }
+        const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+        return [hue2rgb(p, q, h + 1 / 3) * 255, hue2rgb(p, q, h) * 255, hue2rgb(p, q, h - 1 / 3) * 255];
+    }
+    const hex2rgb = hx => { const m = /^#?([0-9a-f]{6})$/i.exec(hx); const n = m ? parseInt(m[1], 16) : 0; return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+    function sampleAt(data, w, h, x, y, rad) {
+        let r = 0, g = 0, b = 0, n = 0;
+        for (let yy = Math.max(0, y - rad); yy <= Math.min(h - 1, y + rad); yy++)
+            for (let xx = Math.max(0, x - rad); xx <= Math.min(w - 1, x + rad); xx++) { const i = (yy * w + xx) * 4; r += data[i]; g += data[i + 1]; b += data[i + 2]; n++; }
+        const [hh, s, l] = rgb2hsl(r / n, g / n, b / n); return { h: hh, s, l };
+    }
+    function matchWeights(data, w, h, sample, range, px, py, connected) {
+        const n = w * h, out = new Float32Array(n), colored = sample.s >= 0.22;
+        const T = colored ? 0.02 + range / 100 * 0.18 : 0.05 + range / 100 * 0.35;
+        for (let p = 0; p < n; p++) {
+            const i = p * 4; const [hh, s, l] = rgb2hsl(data[i], data[i + 1], data[i + 2]);
+            let wt = 0;
+            if (colored) { if (s > 0.15) { let dh = Math.abs(hh - sample.h); dh = Math.min(dh, 1 - dh); if (dh < T) wt = 1 - Math.pow(dh / T, 3); } }
+            else if (s < 0.25) { const dl = Math.abs(l - sample.l); if (dl < T) wt = 1 - Math.pow(dl / T, 3); }
+            out[p] = wt;
+        }
+        if (!connected) return out;
+        const keep = new Uint8Array(n), stack = [py * w + px];
+        if (out[stack[0]] <= 0.05) return new Float32Array(n);
+        keep[stack[0]] = 1;
+        while (stack.length) {
+            const p = stack.pop(), x = p % w, y = (p / w) | 0;
+            const nb = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1];
+            for (const q of nb) if (q >= 0 && !keep[q] && out[q] > 0.05) { keep[q] = 1; stack.push(q); }
+        }
+        for (let p = 0; p < n; p++) if (!keep[p]) out[p] = 0;
+        return out;
+    }
+    function applyColor(src, dst, wts, sample, targetRgb) {
+        const [th, ts, tl] = rgb2hsl(targetRgb[0], targetRgb[1], targetRgb[2]);
+        const colored = sample.s >= 0.22;
+        for (let p = 0; p < wts.length; p++) {
+            const i = p * 4, wt = wts[p];
+            if (wt <= 0) { dst[i] = src[i]; dst[i + 1] = src[i + 1]; dst[i + 2] = src[i + 2]; dst[i + 3] = src[i + 3]; continue; }
+            const [, s, l] = rgb2hsl(src[i], src[i + 1], src[i + 2]);
+            const nl = clamp(l + (tl - sample.l), 0, 1);
+            const ns = ts < 0.05 ? 0 : colored ? clamp(ts * (s / Math.max(sample.s, 0.05)), 0, 1) : ts * 0.9;
+            const [r, g, b] = hsl2rgb(th, ns, nl);
+            dst[i] = src[i] + (r - src[i]) * wt; dst[i + 1] = src[i + 1] + (g - src[i + 1]) * wt; dst[i + 2] = src[i + 2] + (b - src[i + 2]) * wt; dst[i + 3] = src[i + 3];
+        }
+    }
+    window.__recolorCore = { rgb2hsl, hsl2rgb, sampleAt, matchWeights, applyColor };
+
+    const SWATCHES = [['Red', '#d62828'], ['Orange', '#f77f00'], ['Yellow', '#fcd116'], ['Green', '#2a9d3c'], ['Blue', '#1d5fd0'], ['Black', '#1a1a1a'], ['Grey', '#8d949e'], ['Camo', '#6b7a3a']];
+    function slotOf(host) {
+        const m = /setActiveTarget\('(\w+)',\s*(\d+),\s*'([^']+)'(?:,\s*(\d+))?\)/.exec(host.getAttribute('onclick') || ''); if (!m) return null;
+        return { type: m[1], key: m[3], sIdx: m[4] != null ? parseInt(m[4], 10) : null };
+    }
+    const getVal = s => s.type === 'main' ? editorItem[s.key] : s.type === 'sub' ? (editorItem.components[s.sIdx] || {}).component_photo : (editorItem.drawings[s.sIdx] || {}).photo;
+    function setVal(s, v) { if (s.type === 'main') editorItem[s.key] = v; else if (s.type === 'sub') editorItem.components[s.sIdx].component_photo = v; else editorItem.drawings[s.sIdx].photo = v; }
+
+    async function openRecolor(slot) {
+        if (!driveSessionIsLive()) { showToast('🔒', 'Connect to Google Drive first (the recolored photo is saved there).'); return; }
+        const url = getVal(slot); if (!url) return;
+        showToast('⏳', 'Loading the photo…', null, null, 2500);
+        const dataUrl = await (window.__pdfPhotoLoader || (u => u))(url);
+        const img = new Image(); img.crossOrigin = 'anonymous';
+        try { await new Promise((ok, bad) => { img.onload = ok; img.onerror = () => bad(new Error('load')); img.src = dataUrl; }); } catch (e) { showToast('⚠️', 'Could not load that photo.'); return; }
+        const k = Math.min(1, 1400 / img.naturalWidth), W = Math.round(img.naturalWidth * k), H = Math.round(img.naturalHeight * k);
+        const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+        const ctx = cv.getContext('2d', { willReadFrequently: true }); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); ctx.drawImage(img, 0, 0, W, H);
+        let base = ctx.getImageData(0, 0, W, H);
+        const work = ctx.createImageData(W, H); work.data.set(base.data);
+        let sample = null, click = null, target = hex2rgb('#d62828'), range = 35, connected = false, committed = 0;
+
+        const ov = document.createElement('div');
+        ov.style.cssText = 'position:fixed;inset:0;z-index:100004;background:rgba(0,0,0,.85);display:flex;align-items:center;justify-content:center;padding:14px';
+        ov.innerHTML = `<div style="background:#0b0f14;border:1px solid #2a3340;border-radius:14px;width:100%;max-width:980px;max-height:94vh;overflow:auto;padding:16px;color:#e5e7eb;font-size:12px">
+            <div style="font-size:15px;font-weight:900;margin-bottom:4px">🎨 Recolor photo</div>
+            <div style="color:#9ca3af;margin-bottom:10px">1) Click the strap (or the button) in the photo &nbsp; 2) Pick the new color &nbsp; 3) Adjust the range until only that part changes. The original photo is kept — this saves a new one.</div>
+            <div style="display:flex;gap:14px;flex-wrap:wrap">
+              <div style="flex:1 1 520px;min-width:0;text-align:center;background:#111827;border-radius:8px;padding:6px"><canvas id="rc-cv" style="max-width:100%;max-height:62vh;cursor:crosshair;border-radius:4px"></canvas></div>
+              <div style="flex:0 0 260px;display:flex;flex-direction:column;gap:10px">
+                <div><div style="font-weight:800;margin-bottom:5px">New color</div><div id="rc-sw" style="display:flex;flex-wrap:wrap;gap:5px"></div>
+                  <div style="display:flex;gap:6px;align-items:center;margin-top:6px"><input id="rc-col" type="color" value="#d62828" style="width:40px;height:28px;background:none;border:0;padding:0"><span style="color:#9ca3af">or pick any color</span></div></div>
+                <div><div style="font-weight:800">Range <span id="rc-rv" style="color:#44D62C">35</span></div><input id="rc-rg" type="range" min="1" max="100" value="35" style="width:100%"><div style="color:#6b7280;font-size:10px">Lower = only the exact color. Higher = more shades.</div></div>
+                <label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input id="rc-cn" type="checkbox"> Only the connected area I clicked</label>
+                <div id="rc-st" style="color:#fbbf24;min-height:30px">Click on the strap in the photo to start.</div>
+                <button id="rc-next" style="padding:8px;border-radius:8px;border:1px solid #374151;background:#111827;color:#d1d5db;font-weight:800;cursor:pointer">✔ Keep this &amp; recolor another part</button>
+                <button id="rc-reset" style="padding:8px;border-radius:8px;border:1px solid #374151;background:#111827;color:#d1d5db;font-weight:800;cursor:pointer">↺ Start over</button>
+                <div style="display:flex;gap:8px;margin-top:auto"><button id="rc-cancel" style="flex:1;padding:9px;border-radius:8px;border:1px solid #374151;background:#111827;color:#d1d5db;font-weight:800;cursor:pointer">Cancel</button><button id="rc-save" style="flex:1;padding:9px;border-radius:8px;border:1px solid #44D62C;background:#44D62C;color:#000;font-weight:900;cursor:pointer">Save photo</button></div>
+              </div></div></div>`;
+        document.body.appendChild(ov);
+        const $ = id => ov.querySelector('#' + id), view = $('rc-cv'); view.width = W; view.height = H; const vctx = view.getContext('2d');
+        SWATCHES.forEach(([n, hx]) => { const b = document.createElement('button'); b.title = n; b.style.cssText = `width:28px;height:28px;border-radius:50%;border:2px solid #374151;cursor:pointer;background:${hx}`; b.onclick = () => { target = hex2rgb(hx); $('rc-col').value = hx; redraw(); }; $('rc-sw').appendChild(b); });
+        $('rc-col').oninput = e => { target = hex2rgb(e.target.value); redraw(); };
+        $('rc-rg').oninput = e => { range = +e.target.value; $('rc-rv').textContent = range; redraw(); };
+        $('rc-cn').onchange = e => { connected = e.target.checked; redraw(); };
+        let pend = false;
+        function redraw() { if (pend) return; pend = true; requestAnimationFrame(() => { pend = false; render(); }); }
+        function render() {
+            if (sample) { const wts = matchWeights(base.data, W, H, sample, range, click.x, click.y, connected); applyColor(base.data, work.data, wts, sample, target); }
+            else work.data.set(base.data);
+            vctx.putImageData(work, 0, 0);
+        }
+        view.onclick = e => {
+            const r = view.getBoundingClientRect(), x = clamp(Math.floor((e.clientX - r.left) / r.width * W), 0, W - 1), y = clamp(Math.floor((e.clientY - r.top) / r.height * H), 0, H - 1);
+            sample = sampleAt(base.data, W, H, x, y, 3); click = { x, y };
+            $('rc-st').style.color = '#86efac'; $('rc-st').textContent = (sample.s >= 0.22 ? 'Colored part selected.' : 'Grey/black/white part selected — use a lower range and “connected area” if other parts change.');
+            render();
+        };
+        $('rc-next').onclick = () => { if (!sample) return; base.data.set(work.data); sample = null; committed++; $('rc-st').style.color = '#fbbf24'; $('rc-st').textContent = 'Kept. Click the next part (e.g. the release button).'; render(); };
+        $('rc-reset').onclick = () => { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); ctx.drawImage(img, 0, 0, W, H); base = ctx.getImageData(0, 0, W, H); work.data.set(base.data); sample = null; committed = 0; $('rc-st').textContent = 'Click on the strap in the photo to start.'; render(); };
+        $('rc-cancel').onclick = () => ov.remove();
+        $('rc-save').onclick = async () => {
+            if (sample) base.data.set(work.data); else if (!committed) { showToast('⚠️', 'Nothing was changed yet — click a part of the photo first.'); return; }
+            const sv = $('rc-save'); sv.disabled = true; sv.textContent = 'Saving…';
+            try {
+                ctx.putImageData(base, 0, 0);
+                const blob = await new Promise(ok => cv.toBlob(ok, 'image/jpeg', 0.92));
+                const fname = `${editorItem.sku_no || 'photo'}-${slot.key || 'photo'}-recolor-${Date.now()}.jpg`;
+                const newUrl = await uploadPhotoToDrive(blob, fname, null);        // null: never delete the old file (other items may share it)
+                if (getVal(slot) !== url) { showToast('⚠️', 'The photo slot changed while you were editing — not replaced.'); ov.remove(); return; }
+                setVal(slot, newUrl); renderEditorForm(); ov.remove();
+                showToast('✅', 'Recolored photo saved. Remember to submit the item.');
+            } catch (e) { console.error(e); showToast('⚠️', 'Could not save the recolored photo: ' + e.message); sv.disabled = false; sv.textContent = 'Save photo'; }
+        };
+        render();
+    }
+    window.openRecolor = openRecolor;
+
+    function decorate() {
+        const c = document.getElementById('editor-form-container'); if (!c || !isFullAccess()) return;
+        c.querySelectorAll('.paste-target').forEach(host => {
+            const img = host.querySelector('img'); if (!img || !(img.getAttribute('src') || '')) return;
+            if (host.querySelector(':scope > .rc-btn')) return;
+            const slot = slotOf(host); if (!slot || slot.type === 'drawing') return;
+            if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+            const b = document.createElement('button');
+            b.type = 'button'; b.className = 'rc-btn'; b.title = 'Recolor this photo (strap / button)'; b.textContent = '🎨';
+            b.style.cssText = 'position:absolute;top:3px;right:3px;z-index:5;width:20px;height:20px;padding:0;border-radius:50%;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.45);font-size:11px;line-height:18px;text-align:center;cursor:pointer';
+            b.onclick = e => { e.stopPropagation(); e.preventDefault(); openRecolor(slot); };
+            host.appendChild(b);
+        });
+    }
+    (function watch() {
+        const c = document.getElementById('editor-form-container'); if (!c) return;
+        let t = null;
+        new MutationObserver(() => { clearTimeout(t); t = setTimeout(() => { try { decorate(); } catch (e) { console.error(e); } }, 200); }).observe(c, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    })();
+    try { decorate(); } catch (e) { }
+})();
 </script>
 </body>
 </html>
